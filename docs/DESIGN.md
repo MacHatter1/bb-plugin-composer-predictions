@@ -5,13 +5,9 @@ step. The [README](../README.md) is the short version.
 
 ## When a prediction is requested
 
-The composer bridge asks for a prediction (`ensure`) when a thread's composer
-is empty and the thread is not running. Only threads whose composer has asked
-are watched; at most 1,000 are tracked at once. The watch list is held in
-memory and is not shortened when a composer closes. A thread leaves it when it
-is archived or deleted, when the cap evicts it, or when the plugin restarts.
-Until then, every reply in that thread starts a prediction, whether or not its
-composer is on screen, so the suggestion is ready on your return.
+The composer bridge calls `ensure` when the thread is displayed with an empty, idle composer. Opening the thread, clearing a draft, reconnecting, and finishing an agent reply can all trigger that check. The server validates saved results before returning them to the composer.
+
+After a job gets a slot, the server asks connected composers to confirm that the original thread still has a visible, empty composer. Any eligible window can confirm. Closing the last eligible composer before the provider call prevents a launch once its withdrawal reaches the server. An unanswered confirmation releases the slot. A CLI or RPC regeneration is an explicit request and can run with the thread closed.
 
 A thread qualifies when it is idle and visible, not archived or deleted, with
 no queued messages and no active background agents. Its conversation must end

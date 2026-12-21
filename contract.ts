@@ -19,12 +19,14 @@ export type ModelSelection = z.infer<typeof modelSelectionSchema>;
 const modelSettingsSchema = z.object({ selection: modelSelectionSchema.nullable(), pickerDefault: modelSelectionSchema.nullable(), catalogError: z.string().nullable() });
 export type ModelSettings = z.infer<typeof modelSettingsSchema>;
 const target = z.object({ threadId: z.string().min(1) });
+export const visibilityRequest = target.extend({ requestId: z.string().uuid() });
 export const rpcContract = defineRpcContract({
   model_get: { input: z.object({}).strict(), output: modelSettingsSchema },
   model_set: { input: modelSelectionSchema, output: modelSettingsSchema },
   model_clear: { input: z.object({}).strict(), output: modelSettingsSchema },
   get: { input: target, output: stateSchema },
   ensure: { input: target, output: stateSchema },
+  visibility: { input: visibilityRequest.extend({ composerId: z.string().min(1).max(64), visible: z.boolean() }), output: z.boolean() },
   regenerate: { input: target, output: stateSchema },
   dismiss: { input: target.extend({ generationId: z.string().nullable() }), output: stateSchema },
 });

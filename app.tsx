@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { definePluginApp, useComposer, useRealtime, useRealtimeConnectionState, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
-import type { PredictionState, rpcContract } from "./contract";
+import { visibilityRequest, type PredictionState, type rpcContract } from "./contract";
 import { mountGhostDecorations, refreshGhost, registerGhost } from "./lib/ghost";
-import { MODEL_CHANGED } from "./lib/channels";
+import { CHANNEL, CONFIRM_VISIBILITY, MODEL_CHANGED, SOURCE_IDLE } from "./lib/channels";
 import { ModelSettingsSection } from "./model-settings";
+
+function composerIsVisible(anchor: HTMLElement | null) {
+  return anchor?.isConnected === true && document.visibilityState === "visible"
+    && anchor.checkVisibility?.({ visibilityProperty: true }) !== false;
+}
 
 function PredictionBridge() {
   const composer = useComposer();
@@ -11,36 +16,100 @@ function PredictionBridge() {
   const settings = useSettings();
   const connection = useRealtimeConnectionState();
   const threadId = composer.scope.kind === "thread" ? composer.scope.threadId : null;
+  const [pageVisible, setPageVisible] = useState(() => document.visibilityState === "visible");
+  const [composerId] = useState(() => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join(""));
   const [prediction, setPrediction] = useState<PredictionState | null>(null);
   const anchor = useRef<HTMLSpanElement>(null);
-  const latest = useRef({ composer, prediction, enabled: settings.values?.enabled !== false, threadId });
-  latest.current = { composer, prediction, enabled: settings.values?.enabled !== false, threadId };
+  const eligible = pageVisible && connection === "connected" && settings.values?.enabled !== false && !!threadId
+    && composer.isEmpty && !composer.isRunning && !composer.isSubmitting;
+  const latest = useRef({ composer, prediction, eligible, threadId });
+  latest.current = { composer, prediction, eligible, threadId };
   const sequence = useRef(0);
-  const mounted = useRef(false);
+  const validated = useRef(false);
+  const refreshAfterValidation = useRef(false);
+  const retryAfterIdle = useRef(false);
+  const confirmation = useRef<{ threadId: string; requestId: string } | null>(null);
   const dismissedGeneration = useRef<string | null>(null);
   const dismissOnArrival = useRef(false);
 
-  const load = useCallback((ensure = false) => {
-    if (!threadId) return;
+  const load = useCallback((ensure = false, retryCanceled = false) => {
+    if (!threadId || !latest.current.eligible || !composerIsVisible(anchor.current)) return;
+    if (!ensure && !validated.current) { refreshAfterValidation.current = true; return; }
+    if (ensure) {
+      validated.current = false;
+      refreshAfterValidation.current = false;
+      retryAfterIdle.current = false;
+      setPrediction(null);
+    }
     const request = ++sequence.current;
     void rpc.call(ensure ? "ensure" : "get", { threadId }).then(state => {
-      if (mounted.current && request === sequence.current && latest.current.threadId === state.threadId) setPrediction(state);
-    }).catch(() => { if (mounted.current && request === sequence.current) setPrediction(null); });
+      if (request !== sequence.current || !latest.current.eligible || latest.current.threadId !== state.threadId
+        || !composerIsVisible(anchor.current)) return;
+      if (ensure && retryCanceled && state.status === "generating") retryAfterIdle.current = true;
+      if (!ensure && state.status === "idle" && retryAfterIdle.current) { load(true); return; }
+      validated.current = true;
+      setPrediction(state);
+      if (ensure && refreshAfterValidation.current) load();
+    }).catch(() => { if (request === sequence.current) setPrediction(null); });
   }, [rpc, threadId]);
+  const revoke = useCallback(() => {
+    const request = confirmation.current;
+    if (!request) return;
+    confirmation.current = null;
+    void rpc.call("visibility", { ...request, composerId, visible: false }).catch(() => {});
+  }, [composerId, rpc]);
   useEffect(() => {
-    mounted.current = true; dismissedGeneration.current = null; dismissOnArrival.current = false; setPrediction(null);
-    if (latest.current.composer.isEmpty && !latest.current.composer.isRunning) load(true);
-    return () => { mounted.current = false; sequence.current++; };
-  }, [threadId, load]);
+    const onVisibility = () => {
+      const visible = document.visibilityState === "visible";
+      if (!visible) {
+        validated.current = false;
+        sequence.current++;
+        revoke();
+      }
+      setPageVisible(visible);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [revoke]);
+  useLayoutEffect(() => {
+    dismissedGeneration.current = null;
+    dismissOnArrival.current = false;
+  }, [threadId]);
+  useLayoutEffect(() => {
+    if (eligible) return;
+    validated.current = false;
+    revoke();
+    if (!pageVisible || connection !== "connected") {
+      validated.current = false;
+      sequence.current++;
+      setPrediction(null);
+    }
+  }, [eligible, pageVisible, connection, revoke]);
+  useLayoutEffect(() => () => {
+    validated.current = false;
+    sequence.current++;
+    revoke();
+  }, [threadId, revoke]);
+  useRealtime(CONFIRM_VISIBILITY, payload => {
+    const request = visibilityRequest.safeParse(payload);
+    if (!request.success || request.data.threadId !== latest.current.threadId || !latest.current.eligible
+      || !composerIsVisible(anchor.current) || dismissOnArrival.current) return;
+    if (confirmation.current?.requestId !== request.data.requestId) revoke();
+    confirmation.current = request.data;
+    void rpc.call("visibility", { ...request.data, composerId, visible: true }).catch(() => {});
+  });
   useEffect(() => {
-    if (composer.isEmpty && !composer.isRunning && settings.values?.enabled !== false) load(true);
-  }, [composer.isEmpty, composer.isRunning, settings.values?.enabled, connection, load]);
-  useRealtime("prediction-changed", payload => {
+    if (eligible) load(true, true);
+  }, [eligible, load, settings.values?.contextCharacters]);
+  useRealtime(CHANNEL, payload => {
     if (payload && typeof payload === "object" && "threadId" in payload && payload.threadId === threadId) load();
+  });
+  useRealtime(SOURCE_IDLE, payload => {
+    if (payload && typeof payload === "object" && "threadId" in payload && payload.threadId === threadId) load(true);
   });
   useRealtime(MODEL_CHANGED, () => {
     setPrediction(null);
-    if (latest.current.composer.isEmpty && !latest.current.composer.isRunning && latest.current.enabled) load(true);
+    load(true);
   });
   const dismiss = useCallback(() => {
     const current = latest.current;
@@ -67,15 +136,15 @@ function PredictionBridge() {
     return registerGhost({
       anchor: anchor.current,
       snapshot() {
-        const { composer, prediction: state, enabled, threadId } = latest.current;
+        const { composer, prediction: state, eligible, threadId } = latest.current;
         return {
           suggestion: state?.suggestion ?? null, generationId: state?.generationId ?? null, compact: composer.layout === "compact",
-          eligible: enabled && !!threadId && state?.threadId === threadId && state.status === "ready" && state.generationId !== dismissedGeneration.current && !dismissOnArrival.current && composer.isEmpty && !composer.isRunning && !composer.isSubmitting,
+          eligible: eligible && validated.current && composerIsVisible(anchor.current) && state?.threadId === threadId && state.status === "ready" && state.generationId !== dismissedGeneration.current && !dismissOnArrival.current,
         };
       },
       accept() {
-        const { composer, prediction: state, enabled, threadId } = latest.current;
-        if (!enabled || !state?.suggestion || state.status !== "ready" || state.threadId !== threadId || !composer.isEmpty || composer.isRunning || composer.isSubmitting || state.generationId === dismissedGeneration.current || dismissOnArrival.current) return false;
+        const { composer, prediction: state, eligible, threadId } = latest.current;
+        if (!eligible || !validated.current || !composerIsVisible(anchor.current) || !state?.suggestion || state.status !== "ready" || state.threadId !== threadId || state.generationId === dismissedGeneration.current || dismissOnArrival.current) return false;
         let applied = false;
         composer.replace(current => {
           if (current.text.trim() || current.mentions.length || current.attachments.length) return current;
@@ -89,7 +158,7 @@ function PredictionBridge() {
     });
   }, [composer.key, dismiss]);
   useEffect(() => { refreshGhost(); });
-  const available = prediction?.threadId === threadId && prediction?.status === "ready" && prediction.generationId !== dismissedGeneration.current && !dismissOnArrival.current && composer.isEmpty && !composer.isRunning && !composer.isSubmitting && settings.values?.enabled !== false;
+  const available = eligible && validated.current && prediction?.threadId === threadId && prediction?.status === "ready" && prediction.generationId !== dismissedGeneration.current && !dismissOnArrival.current;
   return <span ref={anchor} data-composer-prediction-bridge="" className="sr-only" role="status" aria-live="polite">{available ? `Suggestion available. Press Tab or swipe right in the message box to insert: ${prediction.suggestion}` : ""}</span>;
 }
 
