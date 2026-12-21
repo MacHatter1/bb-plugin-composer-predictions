@@ -154,7 +154,7 @@ export function mountGhostDecorations(doc: Document): () => void {
       const generationId = swipe.generationId;
       const delta = displacement(event, event.changedTouches[0]);
       cancelSwipe();
-      if (!delta || delta.dx < 48 || delta.dx < delta.dy * 2 || generationId !== lastGeneration) return;
+      if (!delta || delta.dx < 36 || delta.dx < delta.dy * 2 || generationId !== lastGeneration) return;
       if (accept() && event.cancelable) event.preventDefault();
     };
     const onCompositionStart = () => { composing = true; hide(); };

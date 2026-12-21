@@ -144,6 +144,17 @@ test("a right swipe inserts once on release without submitting", () => {
   f.cleanup();
 });
 
+test("a short deliberate swipe accepts on release despite minor vertical drift", () => {
+  const f = fixture();
+  try {
+    f.touch("touchstart");
+    f.touch("touchmove", 102, 55);
+    assert.equal(f.accepted(), 0);
+    assert.equal(f.touch("touchend", 116, 60).defaultPrevented, true);
+    assert.equal(f.accepted(), 1);
+  } finally { f.cleanup(); }
+});
+
 test("taps, left swipes, vertical and diagonal scrolling are not accepted or prevented", () => {
   for (const [x, y] of [[80, 50], [40, 50], [85, 110], [140, 110]]) {
     const f = fixture(); f.touch("touchstart");
