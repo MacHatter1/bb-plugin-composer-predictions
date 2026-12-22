@@ -24,6 +24,7 @@ async function fixture(ensure?: () => Promise<PredictionState>) {
     composer: { scope: { kind: "thread", threadId: "a" } }, settings: { enabled: true },
     rpc: {
       ensure: ensure ?? (() => state), get: () => state,
+      visibility: () => true,
       dismiss(input: unknown) { const data = input as { generationId: string }; if (data.generationId === state.generationId) state = { ...state, status: "dismissed", suggestion: null }; return state; },
     },
   });
@@ -185,4 +186,66 @@ test("a model change refreshes only an empty idle composer", async () => {
     assert.equal(f.slot.inspection.rpcCalls.filter(call => call.method === "ensure").length, withDraft);
     assert.equal(f.slot.inspection.composer.text, "My unsent draft");
   } finally { await f.cleanup(); }
+});
+test("returning to a mounted composer waits for a validated suggestion", async () => {
+  let calls = 0;
+  let validate!: (state: PredictionState) => void;
+  const validation = new Promise<PredictionState>(resolve => { validate = resolve; });
+  const f = await fixture(async () => ++calls === 1 ? initial : validation);
+  const changeVisibility = async (state: DocumentVisibilityState) => {
+    Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
+    await act(async () => { document.dispatchEvent(new dom.window.Event("visibilitychange")); });
+  };
+  try {
+    await waitFor(() => assert.equal(f.visible(), true));
+    await changeVisibility("hidden");
+    assert.equal(f.visible(), false);
+    await changeVisibility("visible");
+    assert.equal(calls, 2);
+    assert.equal((await f.press("Tab")).defaultPrevented, false);
+    validate({ ...initial, generationId: "new", suggestion: "Review the new answer" });
+    await waitFor(() => assert.equal(f.visible(), true));
+    await f.press("Tab");
+    assert.equal(f.slot.inspection.composer.text, "Review the new answer");
+  } finally {
+    validate(initial);
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    await f.cleanup();
+  }
+});
+test("an eligible composer retries one canceled generation", async () => {
+  let calls = 0;
+  const f = await fixture(async () => {
+    calls++;
+    return { ...initial, status: "generating", suggestion: null };
+  });
+  try {
+    assert.equal(calls, 1);
+    const idle: PredictionState = { ...initial, status: "idle", generationId: null, sourceKey: null, suggestion: null, model: null };
+    await f.update(idle);
+    assert.equal(calls, 2);
+    await f.update(idle);
+    assert.equal(calls, 2);
+    assert.equal(f.visible(), false);
+  } finally { await f.cleanup(); }
+});
+test("only the visible matching composer confirms and withdrawing it revokes the confirmation", async () => {
+  const f = await fixture();
+  const request = { threadId: "a", requestId: crypto.randomUUID() };
+  const calls = () => f.slot.inspection.rpcCalls.filter(call => call.method === "visibility");
+  try {
+    await f.slot.behavior.emitRealtime("prediction-confirm-visibility", { ...request, threadId: "other" });
+    assert.equal(calls().length, 0);
+    await f.slot.behavior.emitRealtime("prediction-confirm-visibility", request);
+    assert.equal(calls().length, 1);
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    await act(async () => { document.dispatchEvent(new dom.window.Event("visibilitychange")); });
+    await f.slot.behavior.emitRealtime("prediction-confirm-visibility", { ...request, requestId: crypto.randomUUID() });
+    assert.equal(calls().length, 2);
+    const [confirmation, withdrawal] = calls();
+    assert.deepEqual(withdrawal.input, { ...(confirmation.input as object), visible: false });
+  } finally {
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    await f.cleanup();
+  }
 });

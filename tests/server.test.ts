@@ -4,10 +4,12 @@ import { readFile } from "node:fs/promises";
 import { createFakePluginHost, makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import type { ModelSettings, PredictionState } from "../contract.ts";
+import { CONFIRM_VISIBILITY } from "../lib/channels.ts";
+import { randomUUID } from "node:crypto";
 
 const source = makeThreadResponse({ id: "source", providerId: "codex", environmentId: "environment" });
 const worker = makeThreadResponse({ id: "worker", visibility: "hidden", title: "Composer prediction helper", originPluginId: "composer-predictions" });
-function fixture(options: { pendingInteraction?: boolean; abandoned?: boolean } = {}) {
+function fixture(options: { pendingInteraction?: boolean; abandoned?: boolean; confirm?: boolean } = {}) {
   const operations: string[] = [];
   const metadata = new Map<string, Record<string, unknown>>();
   let spawned = 0;
@@ -42,7 +44,25 @@ function fixture(options: { pendingInteraction?: boolean; abandoned?: boolean } 
       models: async () => ({ providers: [{ id: "codex", available: true, capabilities: { permissionModes: ["auto"] } }], models: [{ id: "model", model: "model", defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] }),
     },
   } });
-  return { ...host, operations };
+  const confirmations = attachComposer(host, options.confirm !== false);
+  return { ...host, operations, confirmations };
+}
+function attachComposer(host: ReturnType<typeof createFakePluginHost>, confirm = true) {
+  const publish = host.bb.realtime.publish.bind(host.bb.realtime);
+  const confirmations: { threadId: string; requestId: string }[] = [];
+  host.bb.realtime.publish = (channel, payload) => {
+    publish(channel, payload);
+    if (channel !== CONFIRM_VISIBILITY) return;
+    const request = payload as (typeof confirmations)[number];
+    confirmations.push(request);
+    if (confirm) void host.harness.behavior.callRpc("visibility", { ...request, composerId: randomUUID(), visible: true });
+  };
+  return confirmations;
+}
+async function reloadWithComposer(harness: ReturnType<typeof fixture>["harness"]) {
+  const host = await harness.lifecycle.reload(plugin);
+  attachComposer(host);
+  return host.harness;
 }
 async function loadPlugin(bb: ReturnType<typeof fixture>["bb"], harness: ReturnType<typeof fixture>["harness"]) {
   await plugin(bb);
@@ -95,6 +115,82 @@ test("server completes a prediction, keeps the source untouched, and cleans up i
     assert.deepEqual(operations, ["stop:worker", "archive:worker"]);
     assert.equal(harness.inspection.sdk.callsTo("threads.send").length, 0);
   } finally { await harness.lifecycle.dispose(); }
+});
+test("manual regeneration does not subscribe closed threads to later replies", async () => {
+  const { bb, harness } = fixture();
+  try {
+    await loadPlugin(bb, harness);
+    await harness.behavior.callRpc("regenerate", { threadId: "source" });
+    assert.equal((await untilSettled(harness)).status, "ready");
+    await harness.behavior.emitThreadEvent("thread.active", { thread: source });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: source, lastAssistantText: "New answer" });
+    await untilSettled(harness);
+    assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, 1);
+  } finally { await harness.lifecycle.dispose(); }
+});
+for (const keepSecondComposer of [false, true]) {
+  test(keepSecondComposer ? "another open composer can confirm without duplicating a request"
+    : "withdrawing the last composer during source recheck cancels the model request", async () => {
+    const { bb, harness, confirmations } = fixture({ confirm: false });
+    let recheckStarted!: () => void;
+    const checking = new Promise<void>(resolve => { recheckStarted = resolve; });
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    harness.sdk.stub("threads.events.list", async ({ limit }: { limit: string }) => {
+      if (limit === "1") { recheckStarted(); await hold; }
+      return [{ seq: 2, type: "item/completed", data: { item: { type: "agentMessage", text: "Validation fixed" } } }];
+    });
+    try {
+      await loadPlugin(bb, harness);
+      await Promise.all([
+        harness.behavior.callRpc("ensure", { threadId: "source" }),
+        harness.behavior.callRpc("ensure", { threadId: "source" }),
+      ]);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(confirmations.length, 1);
+      const request = confirmations[0];
+      const first = { ...request, composerId: randomUUID() };
+      await harness.behavior.callRpc("visibility", { ...first, visible: true });
+      await checking;
+      await harness.behavior.callRpc("visibility", { ...first, visible: false });
+      assert.equal(await harness.behavior.callRpc("visibility", { ...first, visible: true }), false);
+      if (keepSecondComposer) {
+        await harness.behavior.callRpc("visibility", { ...request, composerId: randomUUID(), visible: true });
+      }
+      release();
+      assert.equal((await untilSettled(harness)).status, keepSecondComposer ? "ready" : "idle");
+      assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, keepSecondComposer ? 1 : 0);
+    } finally { release(); await harness.lifecycle.dispose(); }
+  });
+}
+test("a composer that closes while queued cannot start a third prediction", { timeout: 6_000 }, async () => {
+  const { bb, harness, confirmations } = fixture({ confirm: false });
+  const outputs = new Map<string, () => void>();
+  harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
+    threadId.startsWith("worker") ? { ...worker, id: threadId } : { ...source, id: threadId });
+  harness.sdk.stub("threads.output", async ({ threadId }: { threadId: string }) => {
+    await new Promise<void>(resolve => outputs.set(threadId, resolve));
+    return { output: '{"suggestion":"Show me the diff"}' };
+  });
+  try {
+    await loadPlugin(bb, harness);
+    for (const threadId of ["first", "second"]) await harness.behavior.callRpc("regenerate", { threadId });
+    for (let attempt = 0; outputs.size < 2 && attempt < 50; attempt++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(outputs.size, 2);
+    assert.equal((await harness.behavior.callRpc("ensure", { threadId: "source" }) as PredictionState).status, "generating");
+    assert.equal(confirmations.length, 0);
+    outputs.get("worker")!();
+    // The source composer is gone and cannot answer the challenge after the slot frees.
+    await new Promise(resolve => setTimeout(resolve, 2_200));
+    assert.equal(confirmations.length, 1);
+    assert.equal((await untilSettled(harness)).status, "idle");
+    assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, 2);
+  } finally {
+    for (const release of outputs.values()) release();
+    await harness.lifecycle.dispose();
+  }
 });
 const personalEnvironment = (id: string, overrides: Record<string, unknown> = {}) => ({
   id, projectId: source.projectId, environmentProviderId: "personal-workspace", environmentProviderInstanceKey: "source",
@@ -404,7 +500,7 @@ test("failed deletion is retried on reload without repeating a successful archiv
     await loadPlugin(bb, harness);
     assert.ok(warned(harness, "delete unavailable"));
     allowDelete = true;
-    current = (await harness.lifecycle.reload(plugin)).harness;
+    current = await reloadWithComposer(harness);
     assert.equal(deleted, true);
     assert.equal(current.inspection.sdk.callsTo("threads.archive").length, 0);
   } finally { await current.lifecycle.dispose(); }
@@ -679,7 +775,7 @@ test("separate prediction model persists across reload, routes through the sourc
     assert.deepEqual(spawn.environment, { type: "reuse", environmentId: "environment" });
     assert.equal(harness.inspection.sdk.callsTo("threads.defaultExecutionOptions").length, 0);
     assert.deepEqual(harness.inspection.sdk.callsTo("providers.models").at(-1)![0], { providerId: "other", environmentId: "environment", signal: (harness.inspection.sdk.callsTo("providers.models").at(-1)![0] as { signal: AbortSignal }).signal });
-    currentHarness = (await harness.lifecycle.reload(plugin)).harness;
+    currentHarness = await reloadWithComposer(harness);
     const discoveryCalls = currentHarness.inspection.sdk.callsTo("providers.list").length;
     assert.deepEqual((await currentHarness.behavior.callRpc("model_get", {}) as ModelSettings).selection, saved.selection);
     assert.equal(currentHarness.inspection.sdk.callsTo("providers.list").length, discoveryCalls, "saved choices do not need discovery or a fallback");
@@ -803,7 +899,7 @@ for (const status of ["ready", "abstained", "dismissed"] as const) {
       await loadPlugin(bb, harness); await harness.behavior.callRpc("ensure", { threadId: "source" });
       let before = await untilSettled(harness);
       if (status === "dismissed") before = await harness.behavior.callRpc("dismiss", { threadId: "source", generationId: before.generationId }) as PredictionState;
-      current = (await harness.lifecycle.reload(plugin)).harness;
+      current = await reloadWithComposer(harness);
       const spawns = current.inspection.sdk.callsTo("threads.spawn").length;
       assert.equal((await current.behavior.callRpc("get", { threadId: "source" }) as PredictionState).suggestion, null, "persisted text must not be shown before validation");
       await current.behavior.callRpc("ensure", { threadId: "source" });
@@ -820,7 +916,7 @@ test("thread movement while offline invalidates a persisted prediction even when
   try {
     await loadPlugin(bb, harness); await harness.behavior.callRpc("ensure", { threadId: "source" });
     const before = await untilSettled(harness);
-    current = (await harness.lifecycle.reload(plugin)).harness;
+    current = await reloadWithComposer(harness);
     current.sdk.stub("threads.events.list", async () => [
       { seq: 21, type: "client/turn/requested", data: { input: "Fix validation" } },
       { seq: 22, type: "item/completed", data: { item: { type: "agentMessage", text: "Validation fixed" } } },
@@ -838,7 +934,7 @@ test("source model changes while offline invalidate a persisted prediction", asy
   try {
     await loadPlugin(bb, harness); await harness.behavior.callRpc("ensure", { threadId: "source" });
     const before = await untilSettled(harness);
-    current = (await harness.lifecycle.reload(plugin)).harness;
+    current = await reloadWithComposer(harness);
     current.sdk.stub("threads.defaultExecutionOptions", async () => ({ model: "new-model", reasoningLevel: "low" }));
     current.sdk.stub("providers.models", async () => ({ providers: [{ id: "codex", capabilities: { permissionModes: ["auto"] } }], models: [{ id: "new-model", model: "new-model", defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] }));
     const spawns = current.inspection.sdk.callsTo("threads.spawn").length;
@@ -854,7 +950,7 @@ test("failed generations are not persisted and a reload permits another attempt"
     harness.sdk.stub("threads.output", async () => ({ output: "invalid" }));
     await loadPlugin(bb, harness); await harness.behavior.callRpc("ensure", { threadId: "source" });
     assert.equal((await untilSettled(harness)).status, "error");
-    current = (await harness.lifecycle.reload(plugin)).harness;
+    current = await reloadWithComposer(harness);
     current.sdk.stub("threads.output", async () => ({ output: '{"suggestion":"Try again"}' }));
     const spawns = current.inspection.sdk.callsTo("threads.spawn").length;
     await current.behavior.callRpc("ensure", { threadId: "source" });
@@ -868,7 +964,7 @@ test("settings invalidate dormant persisted entries and explicit regeneration by
   try {
     await loadPlugin(bb, harness); await harness.behavior.callRpc("ensure", { threadId: "source" });
     const before = await untilSettled(harness);
-    current = (await harness.lifecycle.reload(plugin)).harness;
+    current = await reloadWithComposer(harness);
     await current.behavior.setSettings({ contextCharacters: 4000 });
     await current.behavior.callRpc("ensure", { threadId: "source" }); const changed = await untilSettled(current);
     assert.notEqual(changed.generationId, before.generationId);
@@ -881,7 +977,7 @@ test("a thread archived while the plugin was offline cannot restore a saved sugg
   let current = harness;
   try {
     await loadPlugin(bb, harness); await harness.behavior.callRpc("ensure", { threadId: "source" }); await untilSettled(harness);
-    current = (await harness.lifecycle.reload(plugin)).harness;
+    current = await reloadWithComposer(harness);
     current.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => threadId === "source" ? { ...source, archivedAt: 1 } : worker);
     const spawns = current.inspection.sdk.callsTo("threads.spawn").length;
     await current.behavior.callRpc("ensure", { threadId: "source" });

@@ -31,11 +31,7 @@ answer is used or the conversation moves on. Providers that support archive
 get that chat archived too. BB helpers are deleted when the conversation moves
 on or you regenerate the prediction. Provider sessions can remain archived;
 the plugin does not permanently delete them. Failed cleanup is retried on reload.
-Normal provider usage applies. Once you open a thread with an empty message
-box, each later reply there costs one request, even when you are not looking
-at it, until the thread
-is archived or deleted or the plugin restarts. At most two helpers run at
-once, and an unchanged conversation reuses its saved result.
+Normal provider usage applies. Automatic predictions start only while the thread is open with an empty message box. An unchanged thread reuses its saved result. At most two helpers run at once.
 
 Each request carries up to 48,000 characters of recent messages and tool
 output by default. A separate prediction model's provider receives that too.

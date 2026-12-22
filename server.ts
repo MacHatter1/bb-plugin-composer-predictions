@@ -1,7 +1,9 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CHANNEL, MODEL_CHANGED, modelSelectionSchema, rpcContract, type ModelSelection, type ModelSettings } from "./contract";
 import { PredictionCoordinator, type Source } from "./lib/coordinator";
+import { CONFIRM_VISIBILITY, SOURCE_IDLE } from "./lib/channels";
 import { CACHE_MIGRATIONS, SqlitePredictionCache } from "./lib/cache";
 import { buildConversation, generationPrompt, parsePrediction, sourceKey, PREDICTION_PROMPT, WORKER_INSTRUCTIONS, type RecordedEvent } from "./lib/prediction";
 
@@ -13,6 +15,12 @@ const missingThreadSchema = z.object({ status: z.literal(404), code: z.literal("
 type Helper = { source: z.infer<typeof helperSourceSchema> | null; archived: boolean; stale: boolean };
 const MODEL_KEY = "prediction-model";
 const PROMPT_KEY = sourceKey(PREDICTION_PROMPT, WORKER_INSTRUCTIONS);
+
+type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
+function canPredict(thread: Thread): boolean {
+  return thread.status === "idle" && thread.visibility !== "hidden" && !thread.archivedAt && !thread.deletedAt
+    && thread.queuedMessageCount === 0 && thread.activeBackgroundAgentCount === 0;
+}
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -26,7 +34,11 @@ export default async function plugin(bb: BbPluginApi) {
   const storedModel = modelSelectionSchema.safeParse(await bb.storage.kv.get(MODEL_KEY));
   let modelSelection: ModelSelection | null = storedModel.success ? storedModel.data : null;
   let modelWrite = Promise.resolve();
-  const interested = new Set<string>();
+  const visibilityChecks = new Map<string, {
+    threadId: string;
+    confirmed: Map<string, boolean>;
+    wake: () => void;
+  }>();
   const workers = new Map<string, Helper>();
   const rejectedWorkers = new Set<string>();
   // Helpers whose provider cannot approve automatically. An approval they raise
@@ -108,7 +120,7 @@ export default async function plugin(bb: BbPluginApi) {
   function clearPredictions() {
     try { cache.clear(); }
     catch (error) { bb.log.warn(`Prediction cache unavailable: ${String(error)}`); }
-    for (const threadId of interested) coordinator.clear(threadId);
+    coordinator.clearAll();
     for (const [threadId, helper] of workers) { helper.stale = true; releaseInBackground(threadId); }
   }
   function staleHelpers(sourceThreadId: string, currentSeq?: number) {
@@ -118,8 +130,8 @@ export default async function plugin(bb: BbPluginApi) {
       releaseInBackground(threadId);
     }
   }
-  function clearPrediction(threadId: string) {
-    if (interested.has(threadId)) coordinator.clear(threadId);
+  function clearPrediction(threadId: string, removeDormant = false) {
+    coordinator.clear(threadId, removeDormant);
     staleHelpers(threadId);
   }
 
@@ -168,7 +180,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (!config.enabled) return null;
     const override = modelSelection;
     const thread = await bb.sdk.threads.get({ threadId, signal });
-    if (thread.status !== "idle" || thread.visibility === "hidden" || thread.archivedAt || thread.deletedAt || thread.queuedMessageCount > 0 || thread.activeBackgroundAgentCount > 0) return null;
+    if (!canPredict(thread)) return null;
     const options = override ? null : await bb.sdk.threads.defaultExecutionOptions({ threadId, signal });
     if (!override && !options?.model) return null;
     const environmentId = await predictionEnvironmentId(threadId, thread.projectId, thread.environmentId, signal);
@@ -198,6 +210,40 @@ export default async function plugin(bb: BbPluginApi) {
       projectId: thread.projectId, environmentId, latestSeq };
     return { key: sourceKey(JSON.stringify(identity), conversation), model: executionModel.model, conversation, latestSeq,
       execution: { projectId: thread.projectId, environmentId, providerId: executionModel.providerId, reasoningLevel: executionModel.reasoningLevel, permissionMode, ...(executionModel.serviceTier ? { serviceTier: executionModel.serviceTier } : {}) } };
+  }
+
+  async function confirmVisibility(threadId: string, latestSeq: number, parentSignal: AbortSignal): Promise<boolean> {
+    parentSignal.throwIfAborted();
+    const requestId = randomUUID();
+    let wake!: () => void;
+    const confirmation = new Promise<void>(resolve => { wake = resolve; });
+    const check = { threadId, confirmed: new Map<string, boolean>(), wake };
+    const deadline = performance.now() + 2_000;
+    const timeout = new AbortController();
+    const signal = AbortSignal.any([parentSignal, timeout.signal]);
+    const timer = setTimeout(() => timeout.abort(), 2_000);
+    signal.addEventListener("abort", wake, { once: true });
+    visibilityChecks.set(requestId, check);
+    try {
+      bb.realtime.publish(CONFIRM_VISIBILITY, { threadId, requestId });
+      await confirmation;
+      signal.throwIfAborted();
+      const hasConfirmation = () => performance.now() < deadline && [...check.confirmed.values()].includes(true);
+      if (!hasConfirmation()) return false;
+      const current = await bb.sdk.threads.get({ threadId, signal });
+      if (!canPredict(current)) return false;
+      const events = await bb.sdk.threads.events.list({
+        threadId, order: "desc", limit: "1", types: ["client/turn/requested", "item/completed"], signal,
+      });
+      return Math.max(0, ...events.map(event => event.seq)) === latestSeq && hasConfirmation();
+    } catch (error) {
+      if (timeout.signal.aborted && !parentSignal.aborted) return false;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", wake);
+      visibilityChecks.delete(requestId);
+    }
   }
   const workerReleases = new Map<string, Promise<void>>();
   // Stop before archive. BB forwards an archive to the provider only once the
@@ -276,7 +322,8 @@ export default async function plugin(bb: BbPluginApi) {
   const coordinator = new PredictionCoordinator<PredictionSource>({
     cache,
     source,
-    async generate(threadId, snapshot, parentSignal) {
+    async generate(threadId, snapshot, parentSignal, force) {
+      if (!force && !await confirmVisibility(threadId, snapshot.latestSeq, parentSignal)) return undefined;
       const execution = snapshot.execution;
       const asksForApproval = execution.permissionMode !== "auto";
       let signal = parentSignal;
@@ -356,24 +403,18 @@ export default async function plugin(bb: BbPluginApi) {
       ? { tools: [], skills: [], instructions: WORKER_INSTRUCTIONS }
       : { tools: [], skills: ["composer-predictions"] });
 
-  function watch(threadId: string) {
-    interested.add(threadId);
-    if (interested.size > 1000) {
-      const oldest = interested.values().next().value;
-      if (oldest) { clearPrediction(oldest); interested.delete(oldest); }
-    }
-  }
   bb.events.on("thread.idle", ({ thread }) => {
     wakeups.get(thread.id)?.();
     if (workers.get(thread.id)?.stale) releaseInBackground(thread.id);
-    if (interested.has(thread.id)) coordinator.request(thread.id);
+    if (thread.visibility !== "hidden" && !thread.archivedAt && !thread.deletedAt && !workers.has(thread.id)) {
+      bb.realtime.publish(SOURCE_IDLE, { threadId: thread.id });
+    }
   });
   bb.events.on("thread.failed", ({ thread }) => { wakeups.get(thread.id)?.(); clearPrediction(thread.id); if (workers.get(thread.id)?.stale) releaseInBackground(thread.id); });
   for (const name of ["thread.active", "thread.archived", "thread.deleted"] as const) {
     bb.events.on(name, ({ thread }) => {
-      clearPrediction(thread.id);
+      clearPrediction(thread.id, name !== "thread.active");
       if (name === "thread.deleted") workers.delete(thread.id);
-      if (name !== "thread.active") interested.delete(thread.id);
     });
   }
   for (const name of ["message.queued", "message.dispatched"] as const) {
@@ -398,8 +439,15 @@ export default async function plugin(bb: BbPluginApi) {
     model_set: selection => changeModel(selection),
     model_clear: () => changeModel(null),
     get: ({ threadId }) => coordinator.get(threadId),
-    ensure: ({ threadId }) => { watch(threadId); return coordinator.request(threadId); },
-    regenerate: ({ threadId }) => { watch(threadId); clearPrediction(threadId); return coordinator.request(threadId, true); },
+    ensure: ({ threadId }) => coordinator.ensure(threadId),
+    visibility: ({ threadId, requestId, composerId, visible }) => {
+      const check = visibilityChecks.get(requestId);
+      if (!check || check.threadId !== threadId || check.confirmed.get(composerId) === false) return false;
+      check.confirmed.set(composerId, visible);
+      if (visible) check.wake();
+      return true;
+    },
+    regenerate: ({ threadId }) => { clearPrediction(threadId); return coordinator.request(threadId, true); },
     dismiss: ({ threadId, generationId }) => coordinator.dismiss(threadId, generationId),
   });
   bb.cli.register({
@@ -408,7 +456,7 @@ export default async function plugin(bb: BbPluginApi) {
     async run(argv) {
       const [command, threadId] = argv.filter(value => value !== "--json");
       if (!threadId || !["show", "regenerate", "dismiss"].includes(command)) return { exitCode: 0, stdout: "bb composer-predictions show|regenerate|dismiss <thread-id> [--json]" };
-      if (command === "regenerate") { watch(threadId); clearPrediction(threadId); coordinator.request(threadId, true); }
+      if (command === "regenerate") { clearPrediction(threadId); coordinator.request(threadId, true); }
       if (command === "dismiss") coordinator.dismiss(threadId, coordinator.get(threadId).generationId);
       const state = coordinator.get(threadId);
       return { exitCode: 0, stdout: argv.includes("--json") ? JSON.stringify(state) : state.suggestion ?? state.status };

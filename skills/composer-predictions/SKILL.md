@@ -7,7 +7,7 @@ description: Inspect, regenerate, or dismiss a thread's Composer Predictions sug
 
 Composer Predictions suggests the user's next message as ghost text in an
 empty thread composer after an agent reply. **Tab**, **→** or a right swipe inside the message box inserts it as an editable
-draft. It never sends anything. Each prediction is one request to a hidden
+draft. Automatic predictions start while the thread is open with an empty composer. Explicit regeneration can run with the thread closed. Each prediction is one model request to a hidden
 helper thread, stopped and then archived once its answer is used or the
 conversation moves on. Providers that support archive get that chat archived
 too. After the source conversation moves on, or a prediction is regenerated,

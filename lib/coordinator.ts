@@ -5,12 +5,12 @@ import type { PredictionCache } from "./cache";
 export interface Source { key: string; model: string; conversation: string }
 interface Adapter<T extends Source> {
   source(threadId: string, signal: AbortSignal): Promise<T | null>;
-  generate(threadId: string, source: T, signal: AbortSignal): Promise<string | null>;
+  generate(threadId: string, source: T, signal: AbortSignal, force: boolean): Promise<string | null | undefined>;
   changed(threadId: string): void;
   log(error: unknown): void;
   cache?: PredictionCache;
 }
-type Job = { controller: AbortController; promise: Promise<void>; validating: boolean; dismissed: boolean };
+type Job = { controller: AbortController; promise: Promise<void>; validation: Promise<void>; validating: boolean; dismissed: boolean };
 export class PredictionCoordinator<T extends Source = Source> {
   private states = new Map<string, PredictionState>();
   private jobs = new Map<string, Job>();
@@ -48,11 +48,23 @@ export class PredictionCoordinator<T extends Source = Source> {
     try { return action(this.adapter.cache); }
     catch (error) { this.adapter.log(`Prediction cache unavailable: ${String(error)}`); }
   }
-  clear(threadId: string) {
+  clear(threadId: string, removeDormant = false) {
     this.restoredIds.delete(threadId);
     this.jobs.get(threadId)?.controller.abort();
     this.jobs.delete(threadId);
+    if (!this.states.has(threadId)) {
+      if (removeDormant) this.withCache(cache => cache.delete(threadId));
+      return;
+    }
     this.set(threadId, { sourceKey: null, generationId: null, status: "idle", suggestion: null, model: null, contextCharacters: 0, error: null });
+  }
+  clearAll() {
+    for (const threadId of new Set([...this.states.keys(), ...this.jobs.keys()])) this.clear(threadId);
+  }
+  async ensure(threadId: string): Promise<PredictionState> {
+    this.request(threadId);
+    await this.jobs.get(threadId)?.validation;
+    return this.get(threadId);
   }
   dismiss(threadId: string, generationId: string | null) {
     const state = this.get(threadId);
@@ -81,7 +93,9 @@ export class PredictionCoordinator<T extends Source = Source> {
     const previous = this.get(threadId);
     const saved = force ? undefined : this.withCache(cache => cache.get(threadId));
     if (force) this.withCache(cache => cache.delete(threadId));
-    const job: Job = { controller: new AbortController(), promise: Promise.resolve(), validating: true,
+    let validated!: () => void;
+    const validation = new Promise<void>(resolve => { validated = resolve; });
+    const job: Job = { controller: new AbortController(), promise: Promise.resolve(), validation, validating: true,
       dismissed: !force && previous.status === "dismissed" && previous.sourceKey === null };
     this.jobs.set(threadId, job);
     this.inflight.add(job);
@@ -104,12 +118,14 @@ export class PredictionCoordinator<T extends Source = Source> {
           this.set(threadId, saved); return;
         }
         this.set(threadId, { sourceKey: source.key, generationId: !force && previous.generationId ? randomUUID() : this.get(threadId).generationId, model: source.model, contextCharacters: source.conversation.length, status: "generating", suggestion: null, error: null });
+        validated();
         await this.acquire(signal);
-        let suggestion: string | null;
-        try { suggestion = await this.adapter.generate(threadId, source, signal); }
+        let suggestion: string | null | undefined;
+        try { suggestion = await this.adapter.generate(threadId, source, signal, force); }
         finally { this.running--; this.waiters.forEach(wake => wake()); }
         signal.throwIfAborted();
-        this.set(threadId, { status: suggestion === null ? "abstained" : "ready", suggestion });
+        if (suggestion === undefined) this.clear(threadId);
+        else this.set(threadId, { status: suggestion === null ? "abstained" : "ready", suggestion });
       } catch (error) {
         if (!signal.aborted) {
           this.adapter.log(error);
@@ -119,6 +135,7 @@ export class PredictionCoordinator<T extends Source = Source> {
           });
         }
       } finally {
+        validated();
         this.inflight.delete(job);
         if (this.jobs.get(threadId) === job) this.jobs.delete(threadId);
       }
